@@ -205,3 +205,19 @@ html[data-theme=light] .nav{background:rgba(255,255,255,.92)}
   .wlist{grid-template-columns:repeat(3,minmax(0,1fr))}
   #settingsBtn{display:none}
 }
+
+/* Small-phone safety: let grid/flex children shrink (charts would otherwise force overflow) */
+.grid > *, .kpis > *, .card, .wcard, .kpi { min-width: 0; }
+.chart-box canvas { max-width: 100%; }
+.kpi .v { overflow-wrap: anywhere; }
+@media (max-width: 359px) {
+  .main { padding-left: 10px; padding-right: 10px; }
+  .card { padding: 12px; }
+  .kpis { gap: 8px; }
+  .kpi { padding: 10px; }
+  .kpi .v { font-size: 16px; }
+  .hero .big { font-size: 28px; }
+  .wcard .vals b { font-size: 12px; }
+  .filters { grid-template-columns: 1fr; }
+  .form .row2 { grid-template-columns: 1fr; }
+}
