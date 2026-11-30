@@ -365,7 +365,7 @@ function viewActivity() {
     <select data-f="method">${opt(S.d.methods.map(m => [m.id, m.name]), f.method, 'All methods')}</select>
   </div>
   <div class="sumline"><span>${list.length} entries</span><span><b class="good num">+${short(inSum)}</b> · <b class="bad num">−${short(outSum)}</b> ${f.month ? `· <a style="color:var(--accent);cursor:pointer" id="allTime">All time</a>` : `· <a style="color:var(--accent);cursor:pointer" id="thisMonth">This month</a>`}</span></div>
-  <div class="card" style="padding:8px 12px">${groups.length ? groups.map(g => `<div class="day-head"><span>${dayLabel(g.d)}</span><span>${(() => { const o = sum(g.items.filter(t => t.type === 'expense'), t => t.amount); return o ? '−' + short(o) : ''; })()}</span></div><div class="list">${g.items.map(txItem).join('')}</div>`).join('') : `<div class="empty"><div class="e">🔎</div>No entries match</div>`}</div>
+  <div class="card" style="padding:8px 12px">${groups.length ? groups.map(g => `<div class="day-head"><span>${dayLabel(g.d)}</span><span>${(() => { const o = sum(g.items.filter(t => t.type === 'expense'), t => t.amount); return o ? `<span style="text-transform:none">−${short(o)}</span>` : ''; })()}</span></div><div class="list">${g.items.map(txItem).join('')}</div>`).join('') : `<div class="empty"><div class="e">🔎</div>No entries match</div>`}</div>
   <div style="display:flex;gap:8px"><button class="btn sm" id="exportXlsx">📊 Export Excel</button><button class="btn sm ghost" id="exportCsv">⬇️ CSV</button></div>`;
 }
 viewActivity.after = () => {};
@@ -539,6 +539,17 @@ function blockedHelp(inApp) {
       : `1. Tap the <b>🔒 / ⚙︎ icon</b> left of the address bar<br>2. <b>Permissions</b> (or Site settings) → <b>Notifications</b> → <b>Allow</b><br>3. Reload the page and tap Enable again.<br><br>Still blocked? Phone <b>Settings → Apps → Chrome → Notifications</b> must be ON. If you installed the Home Screen app, also check <b>Settings → Apps → Family Money → Notifications</b>.`;
   openSheet('Notifications are blocked', `<div class="form"><div class="hint" style="font-size:14px;line-height:1.6">${steps}</div><button class="btn" id="copyUrl">📋 Copy website link</button></div>`, root => { $('#copyUrl', root).onclick = () => { navigator.clipboard?.writeText(url); toast('Link copied ✓'); }; });
 }
+async function syncPush() {
+  // keep this device's subscription saved (iOS/Chrome can rotate it); silent
+  try {
+    if (!pushSupported() || Notification.permission !== 'granted') return;
+    const reg = await navigator.serviceWorker.getRegistration(); const sub = await reg?.pushManager.getSubscription();
+    if (!sub) { if (localStorage.getItem('fm-push') === '1') localStorage.removeItem('fm-push'); return; }
+    const j = sub.toJSON();
+    await sb.from('push_subscriptions').upsert({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, device: deviceName() }, { onConflict: 'endpoint' });
+    localStorage.setItem('fm-push', '1');
+  } catch (_) {}
+}
 async function disablePush() {
   loading(true);
   try { const reg = await navigator.serviceWorker.getRegistration(); const sub = await reg?.pushManager.getSubscription(); if (sub) { await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint); await sub.unsubscribe(); } localStorage.removeItem('fm-push'); toast('Notifications off on this device'); render(); }
@@ -601,10 +612,20 @@ function wireChips(root) {
   }));
 }
 
+/* Keep an investment's current value in step with SIP / redeem entries */
+const invEffect = t => (t && t.ref_id && (t.type === 'investment' || t.type === 'withdrawal')) ? [t.ref_id, (t.type === 'investment' ? 1 : -1) * (+t.amount || 0)] : null;
+async function applyInvDeltas(pairs) {
+  const d = {}; pairs.filter(Boolean).forEach(([id, v]) => d[id] = (d[id] || 0) + v);
+  for (const [id, v] of Object.entries(d)) {
+    const inv = M.inv.get(id); if (!inv || !v || inv.current_value == null) continue;
+    await save('investments', { id, current_value: Math.max(0, +inv.current_value + v), updated_at: new Date().toISOString() });
+  }
+}
+
 /* Transaction form */
 function txForm(tx = {}, preset = {}) {
   const t = { type: 'expense', date: today(), person_id: S.lastPerson ?? S.d.people[0]?.id ?? null, method_id: S.lastMethod || S.d.methods.find(m => m.kind === 'upi')?.id, ...preset, ...tx };
-  const isEdit = !!tx.id;
+  const isEdit = !!tx.id; const prev = isEdit ? { ...tx } : null;
   const typeChips = Object.entries(TYPES).map(([k, v]) => [k, `${v.icon} ${v.label}`]);
   openSheet(isEdit ? 'Edit entry' : 'Add entry', `<form class="form" id="txf">
     ${chipsHtml('type', typeChips, t.type)}
@@ -652,7 +673,7 @@ function txForm(tx = {}, preset = {}) {
     f.amount.addEventListener('input', updEmi);
     renderDyn();
     if (!isEdit) setTimeout(() => f.amount.focus(), 250);
-    if (isEdit) $('#txDel', root).onclick = async () => { if (!confirm('Delete this entry?')) return; loading(true); try { await removeRow('transactions', tx.id); closeSheet(); render(); toast('Deleted'); } finally { loading(false); } };
+    if (isEdit) $('#txDel', root).onclick = async () => { if (!confirm('Delete this entry?')) return; loading(true); try { await removeRow('transactions', tx.id); const e = invEffect(prev); if (e) await applyInvDeltas([[e[0], -e[1]]]); closeSheet(); render(); toast('Deleted'); } finally { loading(false); } };
     f.onsubmit = async e => {
       e.preventDefault(); const type = f.type.value, amount = +f.amount.value;
       if (!(amount > 0)) return toast('Enter an amount', 'err');
@@ -664,9 +685,9 @@ function txForm(tx = {}, preset = {}) {
       loading(true);
       try {
         await save('transactions', row);
-        if ((type === 'investment' || type === 'withdrawal') && f.bumpValue?.checked) {
-          const inv = M.inv.get(row.ref_id); const prevAmt = isEdit && tx.ref_id === row.ref_id && tx.type === type ? +tx.amount : 0;
-          if (inv) { const base = inv.current_value != null ? +inv.current_value : null; if (base != null) await save('investments', { id: inv.id, current_value: Math.max(0, base + (type === 'investment' ? 1 : -1) * (amount - prevAmt)), updated_at: new Date().toISOString() }); }
+        if (f.bumpValue?.checked || (prev && invEffect(prev))) {
+          const old = invEffect(prev), neu = f.bumpValue?.checked ? invEffect(row) : null;
+          await applyInvDeltas([old && [old[0], -old[1]], neu]);
         }
         S.lastPerson = row.person_id; if (row.method_id && type === 'expense') S.lastMethod = row.method_id;
         closeSheet(); render(); toast(isEdit ? 'Saved ✓' : `${TYPES[type].label} added ✓`);
@@ -845,7 +866,7 @@ async function onAuth(session) {
   if (session) {
     if (S.authed) return; S.authed = true;
     $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
-    S.lastLoad = Date.now(); await loadAll(); render();
+    S.lastLoad = Date.now(); await loadAll(); render(); syncPush().then(() => { if (S.view === 'home' || S.view === 'settings') render(); });
   } else {
     S.authed = false; $('#app').classList.add('hidden'); $('#login').classList.remove('hidden'); closeSheet();
   }
